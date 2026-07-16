@@ -1,0 +1,192 @@
+// This is your Prisma schema file
+// Learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  STUDENT
+  ADMIN
+}
+
+enum Domain {
+  MARKETING
+  FOUNDERS_OFFICE
+  PRODUCT
+  SALES
+  CONSULTING
+  GENERIC
+}
+
+enum PairStatus {
+  PENDING     // pair generated, no scores submitted yet
+  ROUND1_DONE // round 1 (as-paired) scores submitted by both sides
+  COMPLETE    // both rounds (roles swapped) fully scored
+}
+
+// A student or admin. Auth identity comes from Google OAuth via NextAuth,
+// scoped to @scaler.com in the NextAuth signIn callback (see auth.ts).
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String
+  image         String?
+  role          Role     @default(STUDENT)
+  domain        Domain   @default(GENERIC)
+  active        Boolean  @default(true) // soft-delete instead of hard delete, so history stays intact
+  createdAt     DateTime @default(now())
+
+  accounts      Account[]
+  sessions      Session[]
+
+  attendances       Attendance[]
+  pairsAsA          Pair[]        @relation("PairPersonA")
+  pairsAsB          Pair[]        @relation("PairPersonB")
+  scoresGivenAsA    Scorecard[]   @relation("ScorecardGivenBy")
+  scoresReceivedAsA Scorecard[]   @relation("ScorecardReceivedBy")
+
+  @@index([domain])
+  @@index([active])
+}
+
+// Standard NextAuth tables (Prisma adapter contract — do not rename fields)
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// One calendar session of mock interviews (e.g. "16 July 2026 evening batch").
+// Distinct from NextAuth's Session model above — this is a cohort meeting, not a login session.
+model MockSession {
+  id         String   @id @default(cuid())
+  date       DateTime @db.Date
+  domainMode String   // 'same' | 'cross' — recorded per session for audit purposes
+  createdById String
+  createdAt  DateTime @default(now())
+
+  attendances Attendance[]
+  pairs       Pair[]
+
+  @@index([date])
+}
+
+model Attendance {
+  id            String      @id @default(cuid())
+  mockSessionId String
+  userId        String
+  present       Boolean     @default(true)
+
+  mockSession MockSession @relation(fields: [mockSessionId], references: [id], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([mockSessionId, userId])
+  @@index([userId])
+}
+
+// A pairing between two people for a given MockSession.
+// personA/personB is just an ordering used to derive the unique pairKey below —
+// it is NOT "who interviews first"; that's tracked per Scorecard (see roundNum + isInterviewer).
+model Pair {
+  id            String     @id @default(cuid())
+  mockSessionId String
+  personAId     String
+  personBId     String
+  pairKey       String     // sorted "userIdA::userIdB", globally unique across ALL history — enforces no-repeat
+  status        PairStatus @default(PENDING)
+  createdAt     DateTime   @default(now())
+
+  mockSession MockSession @relation(fields: [mockSessionId], references: [id], onDelete: Cascade)
+  personA     User        @relation("PairPersonA", fields: [personAId], references: [id])
+  personB     User        @relation("PairPersonB", fields: [personBId], references: [id])
+  scorecards  Scorecard[]
+
+  @@unique([pairKey]) // <-- this line is the entire no-repeat-ever guarantee, enforced by the DB itself
+  @@index([mockSessionId])
+}
+
+// One scorecard = one person scoring one other person for one round.
+// roundNum 1 = as originally paired; roundNum 2 = roles swapped.
+// isInterviewer = true means this scorecard IS Card A (interviewer judging interviewee).
+// isInterviewer = false means this scorecard IS Card B (interviewee judging interviewer).
+// The 7 dimension scores are stored as named columns (not JSON) so the DB can
+// enforce 1-5 range constraints and so aggregate queries stay simple SQL.
+model Scorecard {
+  id         String   @id @default(cuid())
+  pairId     String
+  roundNum   Int      // 1 or 2
+
+  givenById    String  // who filled this card
+  receivedById String  // who this card is about
+
+  isInterviewer Boolean // true = Card A shape, false = Card B shape
+
+  // Card A dimensions (used when isInterviewer = true)
+  structure     Int?
+  evidence      Int?
+  relevance     Int?
+  presence      Int?
+  authenticity  Int?
+  motivation    Int?
+  problemSolving Int?
+
+  // Card B dimensions (used when isInterviewer = false)
+  questions     Int?
+  probing       Int?
+  listening     Int?
+  tone          Int?
+  pacing        Int?
+  caseHandling  Int?
+  feedback      Int?
+
+  topStrength String? @db.Text
+  oneToImprove String? @db.Text
+
+  total     Int?     // denormalized sum, computed on submit — kept for fast leaderboard queries
+  submittedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  pair       Pair @relation(fields: [pairId], references: [id], onDelete: Cascade)
+  givenBy    User @relation("ScorecardGivenBy", fields: [givenById], references: [id])
+  receivedBy User @relation("ScorecardReceivedBy", fields: [receivedById], references: [id])
+
+  @@unique([pairId, roundNum, isInterviewer]) // exactly one Card A and one Card B per round per pair
+  @@index([receivedById])
+  @@index([givenById])
+}
