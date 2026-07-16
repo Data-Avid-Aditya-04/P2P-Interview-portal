@@ -10,7 +10,7 @@ import { pool } from "@/lib/db";
 // own — Google does not enforce hd server-side for personal Gmail accounts
 // impersonating a similar flow, so the actual enforcement must happen here,
 // checking the verified email domain on every sign-in.
-const ALLOWED_DOMAIN = "scaler.com";
+const ALLOWED_DOMAIN = "ssb.scaler.com";
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
   // trustHost: true is required in containerized/proxy environments (Docker,
